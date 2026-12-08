@@ -1,0 +1,253 @@
+"""
+app.py
+------
+Streamlit chat UI for BundleIQ — TeleConnect's AI plan assistant.
+
+Session 13: Streamlit Frontend + Human-in-the-Loop.
+
+Architecture:
+  - Streamlit chat interface wraps the S12 multi-agent graph
+  - Every query passes through: Supervisor → [Plans|Promotions|Escalate|Decline] → Compliance Agent
+  - Human-in-the-loop (HITL): when the Compliance Agent revises a response,
+    the operator sees the revised text and must approve or discard before it
+    is shown to the customer.
+
+Run:
+    streamlit run app.py   (from inside s13/solution/)
+"""
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import streamlit as st
+from dotenv import load_dotenv
+
+sys.path.insert(0, str(Path(__file__).parent))
+load_dotenv()
+
+from bundleiq.agent import build_graph  # noqa: E402
+import bundleiq.nodes as _nodes         # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# S13: Token streaming — bridges llm.stream() in nodes.py to the Streamlit UI
+# ---------------------------------------------------------------------------
+
+class _StreamingState:
+    """Receives tokens from nodes.py via _nodes._stream_callback and renders
+    them incrementally into a Streamlit placeholder."""
+
+    def __init__(self, placeholder, token_delay: float = 0.0) -> None:
+        self._placeholder = placeholder
+        self._text = ""
+        self._delay = token_delay
+
+    def __call__(self, token: str) -> None:
+        self._text += token
+        self._placeholder.markdown(self._text + "▌")
+        if self._delay > 0:
+            time.sleep(self._delay)
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+
+# ---------------------------------------------------------------------------
+# Helper functions (pure, testable -- no Streamlit calls)
+# ---------------------------------------------------------------------------
+
+def build_input_state(message: str) -> dict:
+    """Return the initial state dict for graph.invoke()."""
+    return {
+        "customer_message":  message,
+        "response":          "",
+        "specialist":        "",
+        "retrieved_docs":    [],
+        "compliance_status": "",
+    }
+
+
+def get_thread_config(thread_id: str) -> dict:
+    """Return the LangGraph thread config dict."""
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def compliance_badge(status: str) -> str:
+    """Return a short human-readable badge for the compliance status."""
+    if status == "PASS":
+        return "✅ Compliant"
+    if status == "REVISED":
+        return "⚠️ Revised"
+    if status.startswith("FAIL"):
+        return "❌ Violation"
+    return ""
+
+
+def needs_human_review(result: dict) -> bool:
+    """Return True when the Compliance Agent revised the response and a human must approve."""
+    return result.get("compliance_status", "") == "REVISED"
+
+
+def format_route_label(result: dict) -> str:
+    """Return a one-line route summary for display as a caption."""
+    qt    = result.get("query_type", "—")
+    sp    = result.get("specialist", "—")
+    cs    = result.get("compliance_status", "")
+    badge = compliance_badge(cs)
+    label = f"Route: {qt} → {sp}"
+    if badge:
+        label += f" | {badge}"
+    return label
+
+
+# ---------------------------------------------------------------------------
+# Streamlit UI
+# ---------------------------------------------------------------------------
+
+def _init_session() -> None:
+    if "graph" not in st.session_state:
+        from langgraph.checkpoint.memory import MemorySaver
+        st.session_state.graph     = build_graph(checkpointer=MemorySaver())
+        st.session_state.thread_id = str(uuid4())
+        st.session_state.messages  = []
+        st.session_state.routes    = []
+
+
+def _sidebar() -> None:
+    with st.sidebar:
+        st.header("📱 BundleIQ")
+        st.caption("TeleConnect Customer Assistant")
+        st.divider()
+
+        if st.button("🔄 New Conversation", use_container_width=True):
+            for key in ["graph", "thread_id", "messages", "routes", "pending_hitl"]:
+                st.session_state.pop(key, None)
+            st.rerun()
+
+        if "thread_id" in st.session_state:
+            st.caption(f"Session: {st.session_state.thread_id[:8]}…")
+
+        st.divider()
+        st.subheader("Agents")
+        st.markdown(
+            "- **Supervisor** — classifies query\n"
+            "- **Plans Agent** — handles plan queries\n"
+            "- **Promotions Agent** — handles offers\n"
+            "- **Compliance Agent** — TRAI rules check\n"
+            "- **Human-in-the-Loop** — reviews revisions"
+        )
+
+        st.divider()
+        st.subheader("Demo settings")
+        st.session_state["token_delay"] = st.slider(
+            "Token delay (ms)",
+            min_value=0, max_value=100, value=st.session_state.get("token_delay", 0),
+            step=5,
+            help="Slow down token streaming so the cursor effect is visible. 0 = full speed.",
+        )
+
+
+def _render_history() -> None:
+    messages = st.session_state.get("messages", [])
+    routes   = st.session_state.get("routes",   [])
+    assistant_idx = 0
+    for msg in messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+        if msg["role"] == "assistant":
+            if assistant_idx < len(routes):
+                st.caption(routes[assistant_idx])
+            assistant_idx += 1
+
+
+def _handle_hitl() -> bool:
+    """Render the HITL approval form if a compliance revision is pending.
+    Returns True while the HITL form is active (blocks further chat input).
+    """
+    if "pending_hitl" not in st.session_state:
+        return False
+
+    pending = st.session_state.pending_hitl
+    st.warning(
+        "⚠️ **Compliance Review Required** — The Compliance Agent revised this response. "
+        "Please review and approve before sending to the customer."
+    )
+
+    with st.form("hitl_approval"):
+        edited = st.text_area(
+            "Review and edit the response if needed:",
+            value=pending["response"],
+            height=220,
+        )
+        col1, col2 = st.columns(2)
+        approved  = col1.form_submit_button("✅ Approve & Send", use_container_width=True)
+        discarded = col2.form_submit_button("❌ Discard",         use_container_width=True)
+
+    if approved:
+        st.session_state.messages.append({"role": "assistant", "content": edited})
+        st.session_state.routes.append(pending["route_label"])
+        del st.session_state.pending_hitl
+        st.rerun()
+    elif discarded:
+        del st.session_state.pending_hitl
+        st.rerun()
+
+    return True
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="BundleIQ | TeleConnect",
+        page_icon="📱",
+        layout="wide",
+    )
+    st.title("📱 BundleIQ | TeleConnect")
+    st.caption("AI-powered plan assistant — Session 13: Streamlit UI + Human-in-the-Loop")
+
+    _init_session()
+    _sidebar()
+    _render_history()
+
+    hitl_active = _handle_hitl()
+
+    if not hitl_active:
+        prompt = st.chat_input("Ask about your TeleConnect plan, offers, or services…")
+        if prompt:
+            st.session_state.messages.append({"role": "user", "content": prompt})
+            with st.chat_message("user"):
+                st.markdown(prompt)
+
+            with st.chat_message("assistant"):
+                placeholder = st.empty()
+
+            delay_ms = st.session_state.get("token_delay", 0)
+            streamer = _StreamingState(placeholder, token_delay=delay_ms / 1000)
+            _nodes._stream_callback = streamer
+            try:
+                result = st.session_state.graph.invoke(
+                    build_input_state(prompt),
+                    config=get_thread_config(st.session_state.thread_id),
+                )
+            finally:
+                _nodes._stream_callback = None
+
+            route_label = format_route_label(result)
+
+            if needs_human_review(result):
+                placeholder.empty()
+                st.session_state.pending_hitl = {
+                    "response":    result["response"],
+                    "route_label": route_label,
+                }
+                st.rerun()
+            else:
+                placeholder.markdown(result["response"])
+                st.caption(route_label)
+                st.session_state.messages.append({"role": "assistant", "content": result["response"]})
+                st.session_state.routes.append(route_label)
+
+
+if __name__ == "__main__":
+    main()
